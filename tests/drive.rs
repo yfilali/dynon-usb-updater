@@ -121,10 +121,12 @@ fn sandbox_detection_reports_the_host_correctly() {
         !sandbox.sandboxed,
         "the test suite does not run in a sandbox"
     );
-    assert!(
-        sandbox.hardware_present,
-        "USB sticks are attached on this machine"
-    );
+    // Detected separately from the scan, so check they agree when a drive is in.
+    if drive::enumerate().is_empty() {
+        eprintln!("skipping the hardware check: no USB drive attached");
+        return;
+    }
+    assert!(sandbox.hardware_present, "a USB drive is attached");
 }
 
 /// The space check runs off what a drive scan actually recorded, so the
@@ -209,6 +211,8 @@ fn measuring_plates_stops_when_asked_and_counts_unreadable_folders() {
         std::fs::Permissions::from_mode(0o000),
     )
     .unwrap();
+    // Root (a CI container) can read it anyway, so nothing is unreadable there.
+    let blocked = std::fs::read_dir(dir.join("US/blocked")).is_err();
     let measured = drive::measure_plates_until(&dir, &AtomicBool::new(false));
     std::fs::set_permissions(
         dir.join("US/blocked"),
@@ -216,11 +220,15 @@ fn measuring_plates_stops_when_asked_and_counts_unreadable_folders() {
     )
     .unwrap();
     let measured = measured.unwrap();
-    assert_eq!(measured.file_count, 1);
-    assert_eq!(
-        measured.unreadable, 1,
-        "an unreadable folder must be reported, not skipped silently"
-    );
+    if blocked {
+        assert_eq!(measured.file_count, 1);
+        assert_eq!(
+            measured.unreadable, 1,
+            "an unreadable folder must be reported, not skipped silently"
+        );
+    } else {
+        eprintln!("skipping the unreadable-folder check: running as root");
+    }
 
     // A drive with no plates folder at all is simply empty, not damaged.
     let empty = drive::measure_plates(&dir.join("missing"));

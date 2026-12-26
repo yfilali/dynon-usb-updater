@@ -15,6 +15,8 @@ jobs:
     container:
       image: ghcr.io/gtk-rs/gtk4-rs/gtk4:latest
     steps:
+      - name: Install libsoup
+        run: dnf install -y libsoup3-devel
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:

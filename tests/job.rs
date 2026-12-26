@@ -322,6 +322,12 @@ fn an_unreadable_plates_subdirectory_stops_the_sync_instead_of_deleting_around_i
     fs::create_dir_all(&blocked).unwrap();
     fs::write(blocked.join("c.png"), b"unreadable").unwrap();
     fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&blocked).is_ok() {
+        // Root (a CI container) can read it anyway, so there is nothing to test.
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: running as root");
+        return;
+    }
 
     let result = std::panic::catch_unwind(|| {
         let (tx, rx) = mpsc::channel();

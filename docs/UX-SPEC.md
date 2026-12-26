@@ -21,7 +21,9 @@ Ground truth this spec was written against (measured on the target machine, not 
 | Serial semantics | The trailing `013712` in the `.dup` filenames matches `CHARTS-013712.key` on both drives — the SkyView chart entitlement ID. |
 | Display | 4K at 200% scale, GNOME/Wayland |
 
-Two consequences the design leans on: the previous cycle leaves **27,490** files where the new cycle has **23,103** images, so a merge is not an option — a full replace of `ChartData/Plates` is required and is genuinely destructive; and the entitlement ID is machine-checkable, which gives us a "this data is for a different aircraft" warning nobody else offers.
+Two consequences the design leans on: the previous cycle leaves **27,490** files where the new cycle has **23,103** images, so a plain merge is not an option — plates the new cycle does not contain have to go, which makes the operation genuinely destructive however carefully it is done; and the entitlement ID is machine-checkable, which gives us a "this data is for a different aircraft" warning nobody else offers.
+
+What the engine does with that is a sync, not a wipe (§6.3.1 for the space arithmetic that falls out of it): compare the drive against the archive, write only what is new or different, delete only what the new cycle no longer has. Most of a cycle's plates are byte-identical to the ones already there, and a drive left with no plates at all is the worst possible state to be interrupted in. Each run leaves a `ChartData/.dynon-plates-index` behind — size, timestamp and CRC-32 per plate — so the next comparison is a directory walk rather than a 10 GB read-back; a plate whose size and timestamp no longer match is read and checksummed as before. `Rewrite Every Plate` ignores the index, for a drive suspected of corrupting what it was given.
 
 ---
 
@@ -66,8 +68,8 @@ space, and whether this update will fit. Drives that already look like SkyView
 drives are offered first; anything else is left alone unless you deliberately
 choose it.
 
-Before writing, it tells you exactly what will be erased and what it will be
-replaced with. While it runs — usually about twenty minutes for a full plates
+Before writing, it tells you exactly what will be written and what, having
+been superseded, will then be cleared away. While it runs — usually about twenty minutes for a full plates
 archive — it shows the current step, the file count, and the time remaining for
 every drive, and it keeps your session awake so a suspend cannot corrupt a drive
 halfway through. Copies are checked by SHA-256 read-back, and every run is
@@ -129,7 +131,7 @@ Everything that is *configuration rather than task* (verify, replace old databas
 | P10 | Drives present, none recognised | Mounts found, none pass the SkyView test |
 | P11 | Drives present, none selected | Recognised drives exist but user deselected all, or all are up to date |
 | P12 | Selected drive is read-only | `access(W_OK)` fails or mount is `ro` |
-| P13 | Selected drive does not fit | Projected bytes > free + reclaimable |
+| P13 | Selected drive does not fit | Peak required bytes > free (§6.3) |
 | P14 | Selected drive is up to date | Installed cycle == target cycle |
 | P15 | Entitlement mismatch | Drive's `CHARTS-nnnnnn.key` ≠ source `.dup` serial |
 | P16 | Manual folder target needs reconnecting | Remembered portal folder no longer accessible |
@@ -141,8 +143,8 @@ Everything that is *configuration rather than task* (verify, replace old databas
 | R0 | Planning (sizing the job, indeterminate) |
 | R1 | Copying databases |
 | R2 | Verifying databases |
-| R3 | Erasing old plates (**point of no return**) |
-| R4 | Extracting plates |
+| R3 | Extracting plates (**point of no return**) |
+| R4 | Erasing old plates |
 | R5 | Finishing writes (fsync/flush) |
 | R6 | Stopping (cancel requested, unwinding) |
 
@@ -525,7 +527,9 @@ P15 `Details` opens an `Adw.AlertDialog`: heading `Registered to a Different Sky
 | Recognised, up to date | `Cycle {new} installed` `.caption .success` | `Already up to date` `.dimmed` |
 | Recognised, no databases | `No databases installed` `.caption .dimmed` | `{free} free · fits` `.dimmed` |
 | Not recognised | `Not a SkyView drive` `.caption .warning` | `{free} free · {total} total` `.dimmed` |
-| Read-only | `Cycle {old}` `.caption` | `Read-only — can't be written to` `.error` |
+| Read-only (mounted drive) | `Cycle {old}` `.caption` | `Read-only — needs repair` `.error` |
+| Read-only (folder target) | `Cycle {old}` `.caption` | `Read-only — can't be written to` `.error` |
+| Unreadable plate folders | `Cycle {old}` `.caption` | `Some plates can't be read — needs repair` `.error` |
 | Won't fit | `Cycle {old} → {new}` `.caption` | `Needs {needed}, {available} available` `.error` |
 | Different SkyView | `Cycle {old} → {new}` `.caption` | `Registered to SkyView {serial}` `.warning` |
 | Folder target | `Folder on this computer` `.caption .dimmed` | `{free} free · fits` `.dimmed` |
@@ -578,8 +582,8 @@ Step lines (`.title-4`), where `{drive}` is the drive currently being written:
 | R1 | `Copying aviation database to {drive}` | `{done} of {total}` (bytes) |
 | R1 | `Copying obstacle database to {drive}` | `{done} of {total}` |
 | R2 | `Checking the copy on {drive}` | `Comparing checksums` |
-| R3 | `Erasing old plates on {drive}` | `{n} files removed` |
-| R4 | `Extracting plates to {drive}` | `{done} of {total} files` |
+| R3 | `Extracting plates to {drive}` | `{done} of {total} files` |
+| R4 | `Erasing old plates on {drive}` | `{n} files removed` |
 | R5 | `Finishing writes to {drive}` | `Do not unplug the drive` |
 | R6 | `Stopping…` | `Finishing the current file` |
 
@@ -615,7 +619,7 @@ Buttons: `Eject Both` / `Eject All` / `Eject {drive}`; `Retry`; `Done`.
 
 With an archive:
 - heading: `Replace Plates on {n} Drives?` (or `Replace Plates on {drive}?`)
-- body: `The plates folder on {drive list} will be erased and rebuilt from {archive}. This takes about {duration} and cannot be undone.`
+- body: `The plates on {drive list} will be brought in line with {archive}: the ones that changed are rewritten, and the ones this cycle no longer has are removed. This takes up to about {duration} and cannot be undone.`
 
 Databases only:
 - heading: `Update {n} Drives?`
@@ -623,7 +627,7 @@ Databases only:
 
 Per-drive `extra-child` rows:
 - title `{drive}`
-- subtitle, assembled: `Copy 2 databases · erase 27,490 plates · write 23,104 plates` — counts are real, from the scan.
+- subtitle, assembled: `Copy 2 databases · sync 23,104 plates` — how many of those are actually rewritten or removed is not known until the drive has been compared, so the dialog states the set being synced rather than a guess at the breakdown.
 - for an unrecognised drive the subtitle is prefixed `Not a SkyView drive · `.
 
 Checkbox (only when an unrecognised drive is included): `I understand that {drive} is not a SkyView drive` / `I understand that {n} of these are not SkyView drives`.
@@ -632,12 +636,14 @@ Responses: `Cancel` · `Replace Plates` (destructive) or `Update` (suggested).
 
 ### 4.12 Stop / close guard (D2)
 
-Before the erase begins (R0–R2): no dialog. Cancel stops immediately; toast `Update stopped. Nothing was changed on your drives.`
+Before the first plate is written (R0–R2): no dialog. Cancel stops immediately; toast `Update stopped. Nothing was changed on your drives.`
 
-After the erase begins (R3–R5), for both the Cancel button and any window-close attempt:
+From the first plate write on (R3–R5), for both the Cancel button and any window-close attempt:
 - heading: `Stop the Update?`
-- body: `{drive}'s plates folder has already been erased. Stopping now leaves it incomplete, and your SkyView will not find your approach plates until you run the update again.`
+- body: `This drive's plates folder is partway through being updated. Stopping now leaves it incomplete, and your SkyView may not find every approach plate until you run the update again.`
 - responses: `Keep Updating` (default, close response) · `Stop Update` (destructive).
+
+Writes land before any deletion runs (§6.3.2) — by design, R3 is the point of no return, not R4. A cycle with heavy plate churn (Dynon names a revised plate by a content hash, so a cycle update routinely renames a large fraction of them) would otherwise spend R3 deleting plates the new cycle still needs, well before R4 has replaced any of them; an interruption in that window would have left the drive without plates it still required. Writing first means the worst an interruption can leave behind is already-superseded plates still sitting on the drive — harmless, and exactly what the next run's compare pass cleans up.
 
 ### 4.13 Preferences (D3)
 
@@ -743,11 +749,12 @@ Plates:    US-Plates-2608.zip (23,104 files, 7.3 GB)
 Drives:    DYNON (/run/media/yacine/DYNON), DYNON2 (/run/media/yacine/DYNON2)
 Options:   verify=on replace-old=on eject=off
 ---
-16:19:26        DYNON: 12.0 GB free, 7.3 GB needed, 6.8 GB reclaimable — fits
+16:19:26        DYNON: writing 7.3 GB, of which 6.8 GB replaces what is already there — needs 573 MB of the 12.0 GB free
 16:19:27        DYNON: removing airmate_av_data_us_2607_013712.dup
 16:19:31 [ok]   DYNON: copied airmate_av_data_us_2608_013712.dup (8.6 MB)
 16:19:44 [ok]   DYNON: checksum matches
-16:20:02 [warn] DYNON: erased 27,490 files from ChartData/Plates
+16:20:02        DYNON: 21,980 plates unchanged, 1,124 to write, 386 to remove (21,980 checked from the drive's index, 0 bytes read back)
+16:21:48 [warn] DYNON: removed 386 plates the new cycle does not contain
 ...
 16:41:18 [ok]   DYNON: 23,104 plates written, Cycle 2608 installed
 ```
@@ -800,10 +807,74 @@ Computed on every change to selection, sources, or drive state — never at comm
 | Sources readable | each selected source `stat`s and opens |
 | Archive valid | central directory parses, ≥ 1 usable member after junk filtering, no `..` or absolute members |
 | Writable | mount is not `ro` and `access(W_OK)` succeeds |
-| Fits | `needed ≤ free + reclaimable`, where `needed = Σ dup_sizes + zip_uncompressed_size` and `reclaimable = du(ChartData/Plates)` when an archive is included, else 0 |
+| Fits | `peak ≤ free`, per §6.3.1. For databases this is net of what `replace-old-databases` reclaims; for plates it is the real, name-matched growth the write pass adds — archive size when there is nothing yet to match it against — because nothing is reclaimed from the plates folder until after the write pass finishes (§6.3.2). |
 | No duplicates | a folder target resolving to the same device+inode as a mounted drive is merged, not listed twice |
 
-`reclaimable` is computed asynchronously per drive on scan (27,490 files on FAT takes a moment); until it lands, the card shows `Checking…` and the drive cannot be part of a commit.
+`du(ChartData/Plates)` is computed asynchronously per drive on scan (27,490 files on FAT takes a moment); until it lands the figure is provisional and the card shows `Checking space…` — but the drive **can** be part of a commit. Waiting buys nothing: the engine re-measures each drive itself before writing anything to it (§6.3.1, last paragraph) and leaves a drive that turns out not to fit untouched, so blocking the button only made the user wait for the same walk twice. A provisional drive is selected by default like any other ready drive; it is never judged "won't fit" (its pessimistic figure is not an answer); and D1 names it — `Space on {name} is still being checked. The update checks it again before writing anything, and leaves a drive untouched if this cycle doesn't fit.` Starting a run stops the window's own walk, so it does not compete with the engine's for the stick.
+
+The walk also counts folders it could not read. On a drive that mounted fine, that is file-system damage, and the card says `Some plates can't be read — needs repair` (§6.3.3).
+
+#### 6.3.1 What a drive actually needs free
+
+Almost every byte written replaces a byte already there, so the requirement is the **high-water mark across the run**, computed per drive from what that drive is holding right now. Implemented in `src/space.rs`; `assess()` is the whole of it and `tests/space.rs` pins each case below.
+
+For the databases, per payload file:
+
+- a file already on the drive **under the same name** is replaced by the `rename` that finishes the copy, so its bytes come back only at the very end — the copy needs its full size free;
+- a differently-named file the run would **delete** (same `.dup` kind, or a `.duc` that really parses as a database package) is removed *before* the copy, so its bytes are available to it. Only when `replace-old-databases` is on; with it off nothing is reclaimed.
+
+For the plates, `job::update_drive` writes every new or changed plate *before* deleting anything the new cycle has no use for (§6.3.2) — so unlike the databases, nothing in `ChartData/Plates` is freed in time to offset the write pass. Crediting the eventual difference (`zip_uncompressed_size − du(ChartData/Plates)`) against the write pass is exactly the bug that shipped and failed two real, nearly-full drives: the pre-flight check credited space that would not actually be free until the run had already finished writing.
+
+But the archive's full size overcorrects just as badly in the other direction, and shipping *that* fix broke the same two drives a second time, the other way: refusing an update that actually fit. On a real cycle most plate *names* recur — though rarely for the same chart (§6.3.2) — and overwriting a same-named file in place costs only its growth, never its full size again, whatever chart it holds.
+
+So `plates_write_growth` (`src/space.rs`) matches the archive's members against what is actually on the drive **by name**: a name with no match costs its full size, a name that matches costs only `max(0, new_size − old_size)`. No checksums, because disk usage depends only on sizes, never on whether the bytes inside changed. This needs a per-file inventory of the plates folder, not just its total — `drive::PlatesInventory` — built by the same background walk that already measures `du(ChartData/Plates)`, so it costs nothing extra to collect. Without that inventory yet (the UI card before its scan lands, or any caller that has not matched), the safe fallback is the archive's full size: pessimistic, but never wrong in the direction that lets a run start that cannot finish.
+
+The eventual difference — `zip_uncompressed_size − du(ChartData/Plates)` — is a separate, smaller question: where the drive ends up once the delete pass has run. That is `plates_net`, shown on the card's usage bar, and it must never be used for the fits check, which needs the peak, not the destination.
+
+The two phases **do not pool headroom** either: databases are copied first, and space the plates sync will later free (there is none, until it is done) is not available while that happens. Pooling them lets a run pass the check and then hit `ENOSPC` on the first copy.
+
+    database_peak = Σ new − Σ freed_early
+    database_net  = database_peak − Σ freed_late
+    plates_peak   = plates_write_growth(archive_members, plates_inventory) + plates_slack
+                    // falls back to zip_uncompressed_size + plates_slack without an inventory to match against
+    plates_net    = zip_uncompressed_size − du(ChartData/Plates)     // signed, for the bar only
+    peak          = max(database_peak + database_slack, database_net + plates_peak, 0)
+
+`slack` is 1% of what that phase writes, floored at 8 MiB and zero for a phase that writes nothing: it covers cluster rounding on FAT (a 4 KB plate occupies a whole 32 KB cluster) and directory growth, which byte arithmetic cannot see.
+
+The card's usage bar shows `used + net`, which is where the drive actually lands once the whole run — delete pass included — has finished: replacing last cycle with a slightly larger one moves it a little, and a smaller cycle moves it *down*. That figure is never what decides whether the run fits. The duration estimate keeps using the gross `bytes_written`: the drive has to push every one of those bytes through whatever the net effect.
+
+The engine re-runs the identical arithmetic in `job::update_drive` against freshly read inputs, because minutes may have passed since the scan — free space included, taken as the smaller of the scan's figure and a fresh reading, so staleness can only make the check stricter. It walks the plates folder exactly once per run and feeds that one listing to both this check and the compare pass; a listing that cannot be completed fails the drive before anything — databases included — is written.
+
+#### 6.3.2 Plates land before anything is removed
+
+The plan computed in §6.3.1 (`to_write`, `to_delete`) is a set of names, and sets say nothing about order. The engine writes every member of `to_write` before removing anything in `to_delete` — never the reverse, and never interleaved per-member.
+
+Plate names are not stable across cycles. An airport plate's name carries the airport's row number in Dynon's `Plates.sqlite`, in hex (`D0C8C01.png` is airport 3212's first chart), and those numbers shift whenever an airport is added or dropped ahead of it; Chart Supplement (`ne_229.png`) and takeoff-minimums (`NC3TO013.png`) pages shift with their page numbers. Measured across one real two-cycle step (2610 → 2612), about 85% of charts changed name, and the same name usually held a *different* airport afterwards. So roughly half of `to_delete` is charts like that, not genuine drops. Deleting first would spend most of R3 removing plates the new cycle still needs, before R4 has replaced a single one of them — so an interruption anywhere in that window leaves the drive missing approach plates it is supposed to still have, for as long as it takes the (not-yet-run) write pass to catch up.
+
+Writing first removes that window. The worst an interruption can leave behind is some already-superseded plates still sitting on the drive under their old names — inert, harmless, and exactly what the next run's compare pass cleans up on its own. Implemented in `job::update_drive`; `tests/job.rs`'s `deletes_never_run_before_the_writes_that_would_replace_their_target` pins it by cancelling the instant the delete phase starts and asserting every `to_write` member is already present with its final bytes.
+
+#### 6.3.2a Plates that only changed name are moved, not rewritten
+
+What actually differs between cycles, from the same measurement (21,918 plates paired by chart identity through `Plates.sqlite`): 3,562 were byte-identical and had only changed name; about 15,500 FAA plates differed only in the effective-date range printed down both margins (`NE-3, 01 OCT 2026 to 29 OCT 2026`), some also re-rendered at a new fixed height; about 2,800 Chart Supplement pages differed by page renumbering (which swaps the odd/even margins) and their footer date; a few percent carried real amendments. The date-only plates are rewritten on purpose: that date is how a pilot confirms a plate is current.
+
+The compare pass therefore keys what it already has by content as well as name. A plate on the drive whose bytes are known — from the index, or read during the compare — and which is not needed under its own name becomes a move source for a wanted member with the same size and CRC-32. Moves run before the write pass, in two steps through `.dynon-move-N.tmp` names so a chain or cycle of renames (this cycle's A is last cycle's B) never overwrites bytes another move still needs. The first move is the point of no return. A move that fails for an ordinary reason falls back to a write; `Rewrite Every Plate` never moves anything. The sync's log line reports `… N moved from another name …`.
+
+#### 6.3.3 A drive whose file system is damaged
+
+A stick pulled from the aircraft without being ejected is left marked dirty, and the kernel mounts FAT and exFAT `errors=remount-ro`: the first inconsistency it trips over mid-run flips the whole volume read-only. That is how a real run failed — after which the old engine tried 203 more plates before giving up, and the user had to leave the app to run `fsck`.
+
+- **Before anything changes**, the engine writes, syncs and deletes a 4 KiB probe file in the drive root. `EROFS`/`EIO` stops the drive there (`ENOSPC` does not — whether the run fits is §6.3.1's question).
+- **During the run**, the first `EROFS` or `EIO` on any write stops that drive immediately. Its outcome is `Failed` with `needs_repair` set and a reason that says so in plain words.
+- **Repair** goes through UDisks2 (`src/repair.rs`), like GNOME Disks: find the file system by mount point, check `CanRepair` for its type, `Unmount`, `Repair`, `Mount` — always remounting, whatever the repair returned — with polkit allowed to ask for a password. The Flatpak needs `--system-talk-name=org.freedesktop.UDisks2`. Where UDisks2 is unreachable or has no checker for the type, the dialog gives the manual steps instead.
+- **Offered** from: the banner for a selected mounted drive that is read-only (`{name} is read-only — its file system probably has errors.` → `Repair…`) or has unreadable plate folders; the result page (`Repair Drive…` instead of `Retry` on a `needs_repair` row); and every mounted card's context menu, so a stick fresh from the aircraft can be checked before it fails.
+- **After a successful repair** the drive's plate index is deleted: a repair can leave a plate with its old size and timestamp but different bytes, which the index would otherwise vouch for. The next update reads every plate back once, and the dialog says it will take longer.
+
+One consequence: the point of no return (R3) is the first plate *write*, not the first deletion — reflected in the R-id table above. A run with nothing to write (full cycle already matches, only discontinued plates to clean up) still marks it at the first deletion, since that is the first destructive action it actually takes.
+
+**Writing first has a real cost, and `create_with_room` is what pays it.** A directory's own size is capped independently of how much free space the volume has — FAT32 limits a non-root directory to 65,536 32-byte entries (2 MiB), and a plates folder that has carried more than one cycle's worth of files without ever being fully cleaned (exactly the backlog write-then-delete is designed to work down gradually) can hit that ceiling outright. At that point not one more file can be *created* there, regardless of free bytes — confirmed directly against two real drives: `df` reported several GB free, `stat` on `ChartData/Plates/US` showed its directory file at exactly 2,097,152 bytes, and even `mkdir` inside it failed with `ENOSPC`.
+
+When a plate's `File::create` fails with `ENOSPC` specifically, `create_with_room` (`src/job.rs`) evicts one entry from `to_delete` — removing it from disk immediately, ahead of the normal cleanup pass — and retries, repeating only as many times as it takes to succeed. It reaches for nothing else: `to_delete` is the only set of names known to have no use under any name in the new cycle, so evicting from it early costs nothing the new cycle needed, though it does reopen the narrow rename-gap risk §6.3.2 otherwise closes, for however many entries a genuinely full directory forces it to touch. On a directory with room to spare — the overwhelming majority of runs — this never triggers at all: `File::create` just succeeds. `tests/job.rs`'s `a_structurally_full_plates_folder_still_completes_by_evicting_only_as_needed` proves it against a real filesystem (a tmpfs mounted with a tiny `nr_inodes` budget, which fails file creation with `ENOSPC` on a full byte budget exactly like FAT32's directory cap does), not a simulation.
 
 ### 6.4 Keyboard map
 
@@ -886,7 +957,8 @@ Written on change (not only on close), so a crash cannot lose them. The applicat
 | E8 | No drives at all | scan | P8 status page + reason 5 | Plug in, or Choose Folder |
 | E9 | Drives invisible (sandbox) | §3.3 algorithm | P9 status page + D9 + reason 5 | Choose Folder, or grant permission |
 | E10 | Nothing selected | continuous | Reason 6 | Select a drive |
-| E11 | Selected drive read-only | scan | Card `.error` + Banner P12 + reason 7 | Deselect, or remount rw |
+| E11 | Selected drive read-only | scan | Card `.error` + Banner P12 + reason 7 | Mounted drive: `Repair…` (§6.3.3). Folder target: Deselect |
+| E11b | Selected drive has unreadable plate folders | scan | Card `.error` + Banner | `Repair…` (§6.3.3) |
 | E12 | Selected drive won't fit | scan + archive size | Card `.error` + Banner P13 + reason 8 | Deselect, or free space |
 | E13 | Folder target unreachable | launch | Card P16 + Banner | Choose again, or remove |
 
@@ -901,7 +973,7 @@ Written on change (not only on close), so a crash cannot lose them. The applicat
 
 ### 7.3 Banner priority
 
-Exactly one banner is shown, first match wins: E7 → E9 → E5/E6 → E1 → E11 → E12 → E13 → E2 → E15 → E17 → E3 → P10 → P0.
+Exactly one banner is shown, first match wins: E7 → E9 → E5/E6 → E1 → E11 → E11b → E12 → E13 → E2 → E15 → E17 → E3 → P10 → P0.
 
 ### 7.4 Runtime failures (during the run)
 
@@ -1005,7 +1077,7 @@ An implementer verifies each item by direct observation. Items marked **[SAFETY]
 12. **[SAFETY]** The primary button is never insensitive without a populated reason label immediately beneath it; verified for all eight reasons in §4.8.
 13. The reason label is the button's `DESCRIBED_BY`; Orca reads the reason when focus lands on the disabled button.
 14. Unplugging a drive removes its card within 2 s with no user action; replugging restores it with its remembered selection.
-15. Free-space verdicts are correct: `needed` includes the uncompressed archive size and `available` includes the reclaimable existing `ChartData/Plates`.
+15. Free-space verdicts are correct, not merely net or merely gross (§6.3.1): a drive already holding most of the same plate names under a similarly-sized new cycle fits in a sliver of free space because only the real growth is charged; a databases-only run gets credit for the databases it retires; and the database copies are never funded by space the plates sync has not freed yet.
 16. The entitlement mismatch warning appears only when both IDs are present and differ, and never for the real matched pair (`013712` on both sides).
 
 **Sandbox fallback**

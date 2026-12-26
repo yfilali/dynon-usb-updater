@@ -4,12 +4,14 @@
 use crate::drive::{self, Drive, EmptyReason, TargetKind};
 use crate::job::{self, DriveOutcome, DriveState, Event, Outcome, Severity};
 use crate::scan::{self, Archive, Cycle, DupFile, DupKind};
+use crate::space;
+use crate::{manifest, repair};
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk::glib::{self, clone};
 use gtk::{gio, CompositeTemplate};
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -147,6 +149,8 @@ enum BannerAction {
     Deselect(String),
     Details(String),
     ChooseAgain(String),
+    /// Repair the file system of the drive with this key.
+    Repair(String),
 }
 
 mod imp {
@@ -250,6 +254,11 @@ mod imp {
         pub help_overlay: RefCell<Option<gtk::ShortcutsWindow>>,
         pub result_details_scroller: RefCell<Option<gtk::Widget>>,
         pub scan_generation: std::cell::Cell<u64>,
+        /// Tells the background space scan to stop walking — set when an
+        /// update starts, so the scan does not compete with it for the stick.
+        pub scan_stop: RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>>,
+        /// Name of the drive being repaired, while a repair is running.
+        pub repairing: RefCell<Option<String>>,
     }
 
     #[glib::object_subclass]
@@ -538,6 +547,18 @@ impl DynonWindow {
             }
         ));
         self.add_action(&show_drive_in_files);
+
+        let repair_drive = gio::SimpleAction::new("repair-drive", Some(glib::VariantTy::STRING));
+        repair_drive.connect_activate(clone!(
+            #[weak(rename_to = win)]
+            self,
+            move |_, param| {
+                if let Some(key) = param.and_then(|v| v.str().map(str::to_string)) {
+                    win.run_banner_action(BannerAction::Repair(key));
+                }
+            }
+        ));
+        self.add_action(&repair_drive);
 
         let choose_again =
             gio::SimpleAction::new("choose-drive-again", Some(glib::VariantTy::STRING));
@@ -1200,10 +1221,16 @@ impl DynonWindow {
             return;
         }
 
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(previous) = imp.scan_stop.replace(Some(stop.clone())) {
+            previous.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             for (key, dir) in targets {
-                let measured = drive::measure_plates(&dir);
+                let Some(measured) = drive::measure_plates_until(&dir, &stop) else {
+                    break;
+                };
                 if tx.send((key, measured)).is_err() {
                     break;
                 }
@@ -1227,13 +1254,13 @@ impl DynonWindow {
                         match rx.try_recv() {
                             Ok((key, measured)) => {
                                 any = true;
-                                let needed = win.bytes_needed();
+                                let payload = win.payload();
                                 let target_cycle = win.imp().sources.borrow().cycle();
                                 let mut cards = win.imp().cards.borrow_mut();
                                 if let Some(card) = cards.iter_mut().find(|c| c.drive.key() == key)
                                 {
-                                    card.drive.reclaimable = Some(measured);
-                                    win.paint_card(card, needed, target_cycle);
+                                    card.drive.plates = Some(measured);
+                                    win.paint_card(card, &payload, target_cycle);
                                 }
                             }
                             Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -1270,14 +1297,21 @@ impl DynonWindow {
         imp.drives_stack.set_visible_child_name("cards");
 
         let remembered = self.remembered_selection();
-        let needed = self.bytes_needed();
+        let payload = self.payload();
         let target_cycle = imp.sources.borrow().cycle();
 
         for drive in drives {
-            let card = self.build_card(&drive, needed, target_cycle);
+            let card = self.build_card(&drive, &payload, target_cycle);
             let key = drive.key();
-            let ready =
-                drive.recognised() && drive.writable && drive.fits(needed) && drive.reachable;
+            let room = space::needed(&payload, &drive);
+            // A drive whose space is still being measured counts as ready:
+            // the update measures it again before writing anything and
+            // leaves it untouched if it does not fit, so waiting here would
+            // only make the user wait twice.
+            let ready = drive.recognised()
+                && drive.writable
+                && drive.reachable
+                && (room.provisional || room.fits(drive.free));
             let up_to_date = target_cycle.is_some() && drive.installed_cycle == target_cycle;
             let checked = if previously_checked.is_empty() {
                 // Safe default: only a recognised, writable, roomy drive that is
@@ -1292,7 +1326,12 @@ impl DynonWindow {
         }
     }
 
-    fn build_card(&self, drive: &Drive, needed: u64, target_cycle: Option<Cycle>) -> Card {
+    fn build_card(
+        &self,
+        drive: &Drive,
+        payload: &space::Payload,
+        target_cycle: Option<Cycle>,
+    ) -> Card {
         let toggle = gtk::ToggleButton::builder()
             .width_request(236)
             .height_request(132)
@@ -1415,12 +1454,12 @@ impl DynonWindow {
             verdict_label,
             level,
         };
-        self.paint_card(&card, needed, target_cycle);
+        self.paint_card(&card, payload, target_cycle);
         card
     }
 
     /// Everything the card says about a drive, in one place.
-    fn paint_card(&self, card: &Card, needed: u64, target_cycle: Option<Cycle>) {
+    fn paint_card(&self, card: &Card, payload: &space::Payload, target_cycle: Option<Cycle>) {
         let drive = &card.drive;
         let cycle = &card.cycle_label;
         let verdict = &card.verdict_label;
@@ -1429,12 +1468,21 @@ impl DynonWindow {
                 label.remove_css_class(class);
             }
         }
+        // Start from a blank verdict on every repaint. The branches below only
+        // fill it when nothing earlier in this same paint has (so "Already up
+        // to date" is not overwritten by "fits"), which meant a verdict left
+        // over from the previous paint — "Checking space…" before the
+        // measurement landed — was never replaced once it had.
+        verdict.set_text("");
 
-        let reclaim = drive.reclaimable.map(|(b, _)| b).unwrap_or(0);
-        let available = drive.free.saturating_add(reclaim);
+        // The bar shows where the drive lands *after* the update, which is
+        // where it is now plus the net change — replacing last cycle with a
+        // slightly larger one moves it a little, not from here to full.
+        let room = space::needed(payload, drive);
+        let used = drive.total.saturating_sub(drive.free);
+        let after = (used as i64 + room.net).max(0) as u64;
         let projected = if drive.total > 0 {
-            ((drive.total.saturating_sub(available)).saturating_add(needed)) as f64
-                / drive.total as f64
+            after as f64 / drive.total as f64
         } else {
             0.0
         };
@@ -1443,7 +1491,7 @@ impl DynonWindow {
             gtk::accessible::Property::Label(&format!("Space on {} after this update", drive.name)),
             gtk::accessible::Property::ValueText(&format!(
                 "{} of {} used",
-                job::size(drive.total.saturating_sub(available).saturating_add(needed)),
+                job::size(after),
                 job::size(drive.total)
             )),
         ]);
@@ -1456,8 +1504,20 @@ impl DynonWindow {
         } else if drive.kind == TargetKind::Folder {
             cycle.set_text("Folder on this computer");
             cycle.add_css_class("dimmed");
-            verdict.set_text(&format!("{} free · fits", job::size(drive.free)));
-            verdict.add_css_class("dimmed");
+            if room.provisional {
+                verdict.set_text("Checking space…");
+                verdict.add_css_class("dimmed");
+            } else if !room.fits(drive.free) {
+                verdict.set_text(&format!(
+                    "Needs {} free, has {}",
+                    job::size(room.peak),
+                    job::size(drive.free)
+                ));
+                verdict.add_css_class("error");
+            } else {
+                verdict.set_text(&format!("{} free · fits", job::size(drive.free)));
+                verdict.add_css_class("dimmed");
+            }
         } else if !drive.recognised() {
             cycle.set_text("Not a SkyView drive");
             cycle.add_css_class("warning");
@@ -1484,14 +1544,27 @@ impl DynonWindow {
                     cycle.add_css_class("dimmed");
                 }
             }
-            if !drive.writable {
+            if !drive.writable && drive.kind == TargetKind::Mounted {
+                // A stick that is normally writable showing up read-only is
+                // almost always the kernel protecting a damaged file system.
+                verdict.set_text("Read-only — needs repair");
+                verdict.add_css_class("error");
+            } else if !drive.writable {
                 verdict.set_text("Read-only — can't be written to");
                 verdict.add_css_class("error");
-            } else if !drive.fits(needed) {
+            } else if drive.plates.as_ref().is_some_and(|p| p.unreadable > 0) {
+                verdict.set_text("Some plates can't be read — needs repair");
+                verdict.add_css_class("error");
+            } else if room.provisional {
+                // The plates folder has not been measured yet, so there is no
+                // honest answer to give (UX spec §6.3).
+                verdict.set_text("Checking space…");
+                verdict.add_css_class("dimmed");
+            } else if !room.fits(drive.free) {
                 verdict.set_text(&format!(
-                    "Needs {}, {} available",
-                    job::size(needed),
-                    job::size(available)
+                    "Needs {} free, has {}",
+                    job::size(room.peak),
+                    job::size(drive.free)
                 ));
                 verdict.add_css_class("error");
             } else if verdict.text().is_empty() {
@@ -1594,10 +1667,10 @@ impl DynonWindow {
     }
 
     fn refresh_cards(&self) {
-        let needed = self.bytes_needed();
+        let payload = self.payload();
         let target_cycle = self.imp().sources.borrow().cycle();
         for card in self.imp().cards.borrow().iter() {
-            self.paint_card(card, needed, target_cycle);
+            self.paint_card(card, &payload, target_cycle);
         }
     }
 
@@ -1612,9 +1685,12 @@ impl DynonWindow {
     }
 
     fn select_all_ready(&self) {
-        let needed = self.bytes_needed();
+        let payload = self.payload();
         for card in self.imp().cards.borrow().iter() {
-            let ready = card.drive.recognised() && card.drive.writable && card.drive.fits(needed);
+            let room = space::needed(&payload, &card.drive);
+            let ready = card.drive.recognised()
+                && card.drive.writable
+                && (room.provisional || room.fits(card.drive.free));
             if ready {
                 card.toggle.set_active(true);
             }
@@ -1627,16 +1703,46 @@ impl DynonWindow {
         }
     }
 
-    fn bytes_needed(&self) -> u64 {
+    /// What this run would write to one drive. Space is then worked out per
+    /// drive from it (`space::needed`), because what a drive needs depends on
+    /// what that drive is already holding — the same payload costs 11 GB on an
+    /// empty stick and almost nothing on one already carrying last cycle.
+    fn payload(&self) -> space::Payload {
         let sources = self.imp().sources.borrow();
-        let dbs: u64 = [&sources.aviation, &sources.obstacle]
-            .iter()
-            .filter_map(|p| p.as_ref())
-            .filter_map(|p| std::fs::metadata(p).ok())
-            .map(|m| m.len())
-            .sum();
-        let package = sources.package.as_ref().map(|p| p.size).unwrap_or(0);
-        dbs + package + sources.archive.as_ref().map(|a| a.total_bytes).unwrap_or(0)
+        let mut databases = Vec::new();
+        for (source, supersedes) in [
+            (&sources.aviation, space::Supersedes::Dup(DupKind::Aviation)),
+            (&sources.obstacle, space::Supersedes::Dup(DupKind::Obstacle)),
+        ] {
+            let Some(source) = source else { continue };
+            databases.push(space::PayloadFile {
+                name: source
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                bytes: std::fs::metadata(source).map(|m| m.len()).unwrap_or(0),
+                supersedes,
+            });
+        }
+        if let Some(package) = &sources.package {
+            databases.push(space::PayloadFile {
+                name: package.name(),
+                bytes: package.size,
+                supersedes: space::Supersedes::Package,
+            });
+        }
+        space::Payload {
+            databases,
+            archive_total: sources.archive.as_ref().map(|a| a.total_bytes),
+            archive_members: sources.archive.as_ref().map(|a| {
+                a.members_stripped(sources.strip_wrapper)
+                    .iter()
+                    .map(|m| (m.dest.clone(), m.size))
+                    .collect()
+            }),
+            replace_old: self.preference("replace-old-databases", true),
+        }
     }
 }
 
@@ -1648,7 +1754,8 @@ impl DynonWindow {
     fn update_ready(&self) {
         let imp = self.imp();
         let selected = self.selected();
-        let needed = self.bytes_needed();
+        let payload = self.payload();
+        let written = payload.bytes_written();
 
         let (folder_missing, folder_label, no_databases_found, nothing_to_copy, loading) = {
             let sources = imp.sources.borrow();
@@ -1677,9 +1784,14 @@ impl DynonWindow {
 
         let no_drives_at_all = imp.cards.borrow().is_empty();
         let bad_selected = selected.iter().find(|d| d.reachable && !d.writable);
-        let full_selected = selected
-            .iter()
-            .find(|d| d.reachable && d.writable && !d.fits(needed));
+        let room = |d: &Drive| space::needed(&payload, d);
+        // Only a measured drive can be judged too full; one still being
+        // measured is checked again by the update itself before it writes.
+        let full_selected = selected.iter().find(|d| {
+            let room = room(d);
+            d.reachable && d.writable && !room.provisional && !room.fits(d.free)
+        });
+        let repairing = imp.repairing.borrow().clone();
 
         let reason: Option<String> = if folder_missing {
             Some("Choose a folder that contains this cycle's files".into())
@@ -1700,6 +1812,8 @@ impl DynonWindow {
                 "{} can't be written to — deselect it to continue",
                 d.name
             ))
+        } else if let Some(name) = repairing {
+            Some(format!("Repairing {name}…"))
         } else {
             full_selected.map(|d| {
                 format!(
@@ -1733,10 +1847,10 @@ impl DynonWindow {
             None => {
                 imp.update_button.set_sensitive(true);
                 let drive_list = drive_list_text(&selected);
-                let duration = duration_text(estimate_seconds(needed));
+                let duration = duration_text(estimate_seconds(written));
                 let mut summary = format!(
                     "Writes {} to {drive_list} · about {duration}",
-                    job::size(needed)
+                    job::size(written)
                 );
                 if self.preference("verify-copies", true) {
                     summary.push_str(" · copies verified");
@@ -1767,7 +1881,7 @@ impl DynonWindow {
             .as_ref()
             .map(|f| abbreviate(f))
             .unwrap_or_default();
-        let needed = self.bytes_needed();
+        let payload = self.payload();
 
         let mut picked: Option<(String, Option<(&'static str, BannerAction)>)> = None;
 
@@ -1812,19 +1926,47 @@ impl DynonWindow {
                 .iter()
                 .find(|c| c.toggle.is_active() && c.drive.reachable && !c.drive.writable)
             {
+                picked = Some(if card.drive.kind == TargetKind::Mounted {
+                    (
+                        format!(
+                            "{} is read-only — its file system probably has errors.",
+                            card.drive.name
+                        ),
+                        Some(("Repair…", BannerAction::Repair(card.drive.key()))),
+                    )
+                } else {
+                    (
+                        format!("{} cannot be written to.", card.drive.name),
+                        Some(("Deselect", BannerAction::Deselect(card.drive.key()))),
+                    )
+                });
+            }
+        }
+        // E11b: selected drive has folders that could not be read.
+        if picked.is_none() {
+            if let Some(card) = cards.iter().find(|c| {
+                c.toggle.is_active()
+                    && c.drive.kind == TargetKind::Mounted
+                    && c.drive.plates.as_ref().is_some_and(|p| p.unreadable > 0)
+            }) {
                 picked = Some((
-                    format!("{} cannot be written to.", card.drive.name),
-                    Some(("Deselect", BannerAction::Deselect(card.drive.key()))),
+                    format!(
+                        "Some plates on {} can't be read — its file system probably has errors.",
+                        card.drive.name
+                    ),
+                    Some(("Repair…", BannerAction::Repair(card.drive.key()))),
                 ));
             }
         }
         // E12: selected drive won't fit.
         if picked.is_none() {
             if let Some(card) = cards.iter().find(|c| {
+                let room = space::needed(&payload, &c.drive);
                 c.toggle.is_active()
                     && c.drive.reachable
                     && c.drive.writable
-                    && !c.drive.fits(needed)
+                    && !room.provisional
+                    && !room.fits(c.drive.free)
             }) {
                 picked = Some((
                     format!("{} does not have room for this update.", card.drive.name),
@@ -1987,6 +2129,18 @@ impl DynonWindow {
             }
             BannerAction::Details(key) => self.show_entitlement_details(&key),
             BannerAction::ChooseAgain(path) => self.choose_folder_again(&path),
+            BannerAction::Repair(key) => {
+                let drive = self
+                    .imp()
+                    .cards
+                    .borrow()
+                    .iter()
+                    .find(|c| c.drive.key() == key)
+                    .map(|c| c.drive.clone());
+                if let Some(drive) = drive {
+                    self.confirm_repair(drive.path, drive.name);
+                }
+            }
         }
     }
 
@@ -2043,6 +2197,117 @@ impl DynonWindow {
         dialog.present(Some(self));
     }
 
+    /// Ask before repairing: the drive disappears for a minute, and the
+    /// system may ask for a password.
+    fn confirm_repair(&self, path: PathBuf, name: String) {
+        if self.imp().repairing.borrow().is_some() {
+            return;
+        }
+        let dialog = adw::AlertDialog::builder()
+            .heading(format!("Repair {name}?"))
+            .body(format!(
+                "{name} is unmounted, checked for file-system errors, fixed, and mounted again. \
+                 This takes about a minute, and your computer may ask for your password. \
+                 Don't unplug the drive until it's done."
+            ))
+            .default_response("repair")
+            .close_response("cancel")
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("repair", "Repair");
+        dialog.set_response_appearance("repair", adw::ResponseAppearance::Suggested);
+        dialog.connect_response(
+            None,
+            clone!(
+                #[weak(rename_to = win)]
+                self,
+                move |_, response| {
+                    if response == "repair" {
+                        win.run_repair(path.clone(), name.clone());
+                    }
+                }
+            ),
+        );
+        dialog.present(Some(self));
+    }
+
+    fn run_repair(&self, path: PathBuf, name: String) {
+        let imp = self.imp();
+        imp.repairing.replace(Some(name.clone()));
+        self.update_ready();
+        self.toast(&format!("Repairing {name}…"));
+        glib::spawn_future_local(clone!(
+            #[weak(rename_to = win)]
+            self,
+            async move {
+                let target = path.clone();
+                let outcome = gio::spawn_blocking(move || repair::repair(&target))
+                    .await
+                    .unwrap_or_else(|_| {
+                        repair::Outcome::Failed("the repair stopped unexpectedly".into())
+                    });
+                win.imp().repairing.replace(None);
+                win.finish_repair(&path, &name, outcome);
+            }
+        ));
+    }
+
+    fn finish_repair(&self, old_path: &Path, name: &str, outcome: repair::Outcome) {
+        let (heading, body) = match &outcome {
+            repair::Outcome::Repaired { mount } => {
+                // A repair can leave a plate with its old size and timestamp
+                // but different bytes, which the drive's plate index would
+                // then vouch for. Without the index the next update reads
+                // every plate back once and rewrites anything damaged.
+                let root = mount.as_deref().unwrap_or(old_path);
+                manifest::discard(&manifest::path(&root.join("ChartData/Plates")));
+                (
+                    format!("{name} Repaired"),
+                    if mount.is_some() {
+                        format!(
+                            "{name}'s file system has been checked and fixed. Run the update again: \
+                             this time it checks every plate on the drive, so it takes longer than usual."
+                        )
+                    } else {
+                        format!(
+                            "{name}'s file system has been checked and fixed, but it could not be mounted \
+                             again. Unplug it and plug it back in, then run the update again."
+                        )
+                    },
+                )
+            }
+            repair::Outcome::NotFixed { .. } => (
+                format!("{name} Could Not Be Fully Repaired"),
+                format!(
+                    "The check found errors it could not fix. Copy off anything you want to keep, \
+                     then reformat {name} as FAT32 (or replace it) before using it in the aircraft."
+                ),
+            ),
+            repair::Outcome::Unavailable(why) => (format!("Can't Repair {name} Here"), why.clone()),
+            repair::Outcome::Failed(why) => (
+                format!("{name} Was Not Repaired"),
+                format!("{}.", capitalize(why)),
+            ),
+        };
+
+        let imp = self.imp();
+        if imp.stack.visible_child_name().as_deref() == Some("result") {
+            self.finish_result();
+        } else {
+            self.refresh_drives();
+        }
+        self.update_ready();
+
+        let dialog = adw::AlertDialog::builder()
+            .heading(heading)
+            .body(body)
+            .default_response("close")
+            .close_response("close")
+            .build();
+        dialog.add_response("close", "Close");
+        dialog.present(Some(self));
+    }
+
     fn choose_folder_again(&self, old_path: &str) {
         let dialog = gtk::FileDialog::builder()
             .title("Select your drive")
@@ -2083,7 +2348,7 @@ impl DynonWindow {
         if selected.is_empty() {
             return;
         }
-        let needed = self.bytes_needed();
+        let written = self.payload().bytes_written();
         let (has_archive, archive_name, archive_count) = {
             let sources = imp.sources.borrow();
             (
@@ -2124,10 +2389,11 @@ impl DynonWindow {
             format!("Update {} Drives?", selected.len())
         };
         let body = if has_archive {
-            let duration = duration_text(estimate_seconds(needed));
+            let duration = duration_text(estimate_seconds(written));
             format!(
-                "The plates folder on {drive_list} will be erased and rebuilt from {archive_name}. \
-                 This takes about {duration} and cannot be undone."
+                "The plates on {drive_list} will be brought in line with {archive_name}: \
+                 the ones that changed are rewritten, and the ones this cycle no longer has \
+                 are removed. This takes up to about {duration} and cannot be undone."
             )
         } else if has_package {
             format!("The database package on {drive_list} will be replaced. Plates are left as they are.")
@@ -2148,9 +2414,10 @@ impl DynonWindow {
                 parts.push("Copy the database package".to_string());
             }
             if has_archive {
-                let existing = drive.reclaimable.map(|(_, n)| n).unwrap_or(0);
-                parts.push(format!("erase {} plates", job::group(existing as u64)));
-                parts.push(format!("write {} plates", job::group(archive_count as u64)));
+                // How many of these actually get rewritten is not known until
+                // the drive has been compared, so the dialog states the set
+                // being synced rather than inventing a count for it.
+                parts.push(format!("sync {} plates", job::group(archive_count as u64)));
             }
             let mut subtitle = parts.join(" · ");
             if !drive.recognised() {
@@ -2175,6 +2442,29 @@ impl DynonWindow {
             .spacing(12)
             .build();
         extra.append(&group);
+
+        // Starting before the window has finished measuring is allowed: the
+        // update measures each drive itself before writing to it. Say so,
+        // so it is a choice made knowingly rather than a surprise later.
+        let payload = self.payload();
+        let unmeasured: Vec<String> = selected
+            .iter()
+            .filter(|d| space::needed(&payload, d).provisional)
+            .map(|d| d.name.clone())
+            .collect();
+        if !unmeasured.is_empty() {
+            let note = gtk::Label::builder()
+                .label(format!(
+                    "Space on {} is still being checked. The update checks it again before \
+                     writing anything, and leaves a drive untouched if this cycle doesn't fit.",
+                    drive_names_text(&unmeasured)
+                ))
+                .wrap(true)
+                .xalign(0.0)
+                .css_classes(["dimmed"])
+                .build();
+            extra.append(&note);
+        }
 
         let checkbox = if !unrecognised_names.is_empty() {
             let label = if unrecognised_names.len() == 1 {
@@ -2263,6 +2553,12 @@ impl DynonWindow {
 impl DynonWindow {
     fn start_job(&self, plan: job::Plan) {
         let imp = self.imp();
+        // The update walks each drive's plates folder itself; a window-side
+        // measurement still running would only compete with it for the stick.
+        imp.scan_generation.set(imp.scan_generation.get() + 1);
+        if let Some(stop) = imp.scan_stop.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let drives = plan.drives.clone();
         let (tx, rx) = channel();
         let cancel = job::Cancel::new();
@@ -2558,7 +2854,9 @@ impl DynonWindow {
         self.show_result(&outcomes);
     }
 
-    /// Guarded stop: before the erase, stop immediately; after it, confirm.
+    /// Guarded stop: before the first plate is touched, stop immediately;
+    /// after it, confirm — the plates folder is mid-update and may not yet
+    /// hold everything the new cycle needs.
     fn request_stop(&self) {
         let imp = self.imp();
         let past = imp
@@ -2577,8 +2875,9 @@ impl DynonWindow {
         let dialog = adw::AlertDialog::builder()
             .heading("Stop the Update?")
             .body(
-                "This drive's plates folder has already been erased. Stopping now leaves it incomplete, \
-                 and your SkyView will not find your approach plates until you run the update again.",
+                "This drive's plates folder is partway through being updated. Stopping now leaves it \
+                 incomplete, and your SkyView may not find every approach plate until you run the \
+                 update again.",
             )
             .default_response("keep")
             .close_response("keep")
@@ -2701,8 +3000,10 @@ fn headline_step(states: &[(String, DriveState)]) -> Option<String> {
         (DriveState::CopyingDatabases, "Copying databases"),
         (DriveState::CheckingCopies, "Checking copies"),
         (DriveState::ComparingPlates, "Checking plates"),
-        (DriveState::ErasingPlates, "Removing old plates"),
+        // Writes land before any deletion, so a drive still extracting is
+        // behind one that has moved on to cleaning up superseded plates.
         (DriveState::ExtractingPlates, "Writing plates"),
+        (DriveState::ErasingPlates, "Removing old plates"),
         (DriveState::Finishing, "Finishing"),
     ];
     for (phase, text) in ORDER {
@@ -2955,7 +3256,20 @@ impl DynonWindow {
             let prefix = gtk::Image::from_icon_name(icon_name);
             prefix.add_css_class(class);
             row.add_prefix(&prefix);
-            if matches!(outcome.result, Outcome::Failed(_)) {
+            if outcome.needs_repair && outcome.kind == TargetKind::Mounted {
+                let repair = gtk::Button::builder()
+                    .label("Repair Drive…")
+                    .css_classes(["flat"])
+                    .valign(gtk::Align::Center)
+                    .build();
+                let (path, name) = (outcome.path.clone(), outcome.name.clone());
+                repair.connect_clicked(clone!(
+                    #[weak(rename_to = win)]
+                    self,
+                    move |_| win.confirm_repair(path.clone(), name.clone())
+                ));
+                row.add_suffix(&repair);
+            } else if matches!(outcome.result, Outcome::Failed(_)) {
                 let retry = gtk::Button::builder()
                     .label("Retry")
                     .css_classes(["flat"])
@@ -4254,6 +4568,17 @@ impl DynonWindow {
             .set_action_and_target_value(Some("win.show-drive-in-files"), Some(&key.to_variant()));
         core.append_item(&show_item);
         menu.append_section(None, &core);
+
+        // Any mounted stick, not only one already showing a problem: a drive
+        // pulled from the aircraft without being ejected can carry errors
+        // that only surface part-way through an update.
+        if drive.kind == TargetKind::Mounted {
+            let repair = gio::Menu::new();
+            let item = gio::MenuItem::new(Some("Repair Drive…"), None);
+            item.set_action_and_target_value(Some("win.repair-drive"), Some(&key.to_variant()));
+            repair.append_item(&item);
+            menu.append_section(None, &repair);
+        }
 
         if drive.kind == TargetKind::Folder {
             let extra = gio::Menu::new();

@@ -24,6 +24,8 @@ finish-args:
   - --socket=fallback-x11
   - --device=dri
   - --filesystem=/run/media
+  # Repairing a damaged drive (src/repair.rs) goes through UDisks2, like GNOME Disks.
+  - --system-talk-name=org.freedesktop.UDisks2
   - --filesystem=xdg-download
 
 modules:

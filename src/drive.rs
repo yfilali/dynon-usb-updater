@@ -2,10 +2,13 @@
 //! evidence needed to tell "nothing plugged in" from "not allowed to look".
 
 use crate::scan::{self, Cycle, DupKind};
+use crate::space::Supersedes;
 use gtk::gio;
 use gtk::prelude::*;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetKind {
@@ -29,9 +32,38 @@ pub struct Drive {
     pub installed_cycle: Option<Cycle>,
     /// Entitlement id from `CHARTS-nnnnnn.key`.
     pub entitlement: Option<String>,
-    /// Bytes and file count under ChartData/Plates, filled in asynchronously.
-    pub reclaimable: Option<(u64, usize)>,
+    /// What is under ChartData/Plates, filled in asynchronously — not just a
+    /// byte count, so the space check can tell a genuinely new plate from
+    /// one merely revised in place (see `space::plates_write_growth`).
+    pub plates: Option<PlatesInventory>,
+    /// The database files sitting in the drive root, with their sizes — what
+    /// a new copy can reclaim by retiring them (see `space`).
+    pub root_databases: Vec<RootDatabase>,
     pub reachable: bool,
+}
+
+/// A database file already in a drive's root.
+#[derive(Debug, Clone)]
+pub struct RootDatabase {
+    pub name: String,
+    pub size: u64,
+    /// What a `.dup` holds. `None` for a `.duc`.
+    pub dup_kind: Option<DupKind>,
+    /// True for a `.duc` that really carries databases rather than firmware —
+    /// the only kind a new package is allowed to replace.
+    pub package: bool,
+}
+
+impl RootDatabase {
+    /// Whether a payload file of this sort retires this file. Mirrors what
+    /// `job::remove_old_databases` and `job::remove_old_packages` actually
+    /// delete, so the space check and the run cannot drift apart.
+    pub fn superseded_by(&self, by: Supersedes) -> bool {
+        match by {
+            Supersedes::Dup(kind) => self.dup_kind == Some(kind),
+            Supersedes::Package => self.package,
+        }
+    }
 }
 
 impl Drive {
@@ -43,12 +75,6 @@ impl Drive {
         self.path.join("ChartData").join("Plates")
     }
 
-    /// Bytes this update needs, against what the drive can offer.
-    pub fn fits(&self, needed: u64) -> bool {
-        let reclaim = self.reclaimable.map(|(b, _)| b).unwrap_or(0);
-        needed <= self.free.saturating_add(reclaim)
-    }
-
     pub fn key(&self) -> String {
         match &self.uuid {
             Some(u) => format!("{u}|{}", self.name),
@@ -57,11 +83,22 @@ impl Drive {
     }
 }
 
-/// Score a drive root against the signals a real SkyView stick carries.
-pub fn recognise(root: &Path, label: &str) -> (u8, Option<Cycle>, Option<String>) {
+/// What one look at a drive root tells us.
+#[derive(Debug, Clone, Default)]
+pub struct Recognition {
+    pub score: u8,
+    pub cycle: Option<Cycle>,
+    pub entitlement: Option<String>,
+    pub databases: Vec<RootDatabase>,
+}
+
+/// Score a drive root against the signals a real SkyView stick carries, and
+/// inventory the database files it is already holding.
+pub fn recognise(root: &Path, label: &str) -> Recognition {
     let mut score = 0u8;
     let mut cycle: Option<Cycle> = None;
     let mut entitlement: Option<String> = None;
+    let mut databases: Vec<RootDatabase> = Vec::new();
     let mut has_dup = false;
     let mut has_key = false;
     let mut has_duc = false;
@@ -86,7 +123,14 @@ pub fn recognise(root: &Path, label: &str) -> (u8, Option<Cycle>, Option<String>
             }
             if lower.ends_with(".dup") {
                 has_dup = true;
-                if scan::classify(&name) == DupKind::Aviation {
+                let kind = scan::classify(&name);
+                databases.push(RootDatabase {
+                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    name: name.clone(),
+                    dup_kind: Some(kind),
+                    package: false,
+                });
+                if kind == DupKind::Aviation {
                     let c = scan::parse_cycle(&name);
                     if c > cycle {
                         cycle = c;
@@ -100,7 +144,14 @@ pub fn recognise(root: &Path, label: &str) -> (u8, Option<Cycle>, Option<String>
                 // exactly like a root `.dup` would, so a drive updated from a
                 // package still reports correctly. Firmware `.duc` files parse
                 // to `None` here and are silently ignored.
-                if let Some(package) = scan::read_package(&entry.path()) {
+                let package = scan::read_package(&entry.path());
+                databases.push(RootDatabase {
+                    size: entry.metadata().map(|m| m.len()).unwrap_or(0),
+                    name: name.clone(),
+                    dup_kind: None,
+                    package: package.is_some(),
+                });
+                if let Some(package) = package {
                     if package.aviation > cycle {
                         cycle = package.aviation;
                     }
@@ -127,7 +178,28 @@ pub fn recognise(root: &Path, label: &str) -> (u8, Option<Cycle>, Option<String>
     if l.contains("dynon") || l.contains("skyview") {
         score += 1;
     }
-    (score, cycle, entitlement)
+    Recognition {
+        score,
+        cycle,
+        entitlement,
+        databases,
+    }
+}
+
+/// The drive root's database inventory on its own. The engine re-reads this
+/// at run time instead of trusting what the scan saw, because minutes may
+/// have passed and the user may have been moving files around.
+pub fn root_databases(root: &Path) -> Vec<RootDatabase> {
+    recognise(root, "").databases
+}
+
+/// Free bytes on the volume holding `path`, read now. `None` when the
+/// system will not say.
+pub fn free_space(path: &Path) -> Option<u64> {
+    gio::File::for_path(path)
+        .query_filesystem_info("filesystem::free", gio::Cancellable::NONE)
+        .ok()
+        .map(|info| info.attribute_uint64("filesystem::free"))
 }
 
 fn capacity(path: &Path) -> (u64, u64, bool) {
@@ -152,7 +224,7 @@ fn capacity(path: &Path) -> (u64, u64, bool) {
 
 fn drive_from_root(path: &Path, name: String, kind: TargetKind, uuid: Option<String>) -> Drive {
     let (total, free, writable) = capacity(path);
-    let (score, installed_cycle, entitlement) = recognise(path, &name);
+    let found = recognise(path, &name);
     Drive {
         path: path.to_path_buf(),
         name,
@@ -161,10 +233,11 @@ fn drive_from_root(path: &Path, name: String, kind: TargetKind, uuid: Option<Str
         total,
         free,
         writable,
-        score,
-        installed_cycle,
-        entitlement,
-        reclaimable: None,
+        score: found.score,
+        installed_cycle: found.cycle,
+        entitlement: found.entitlement,
+        plates: None,
+        root_databases: found.databases,
         reachable: true,
     }
 }
@@ -232,26 +305,77 @@ pub fn folder_target(path: &Path) -> Drive {
     drive
 }
 
-/// Bytes and file count under a drive's plates folder.
-pub fn measure_plates(dir: &Path) -> (u64, usize) {
-    let (mut bytes, mut files) = (0u64, 0usize);
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
+/// What a drive's plates folder holds right now, filed by relative path.
+///
+/// The per-file sizes exist for one reason: telling a plate the new cycle
+/// merely revises (same name, needs only the size difference in free space)
+/// from one it adds outright (new name, needs its full size) — see
+/// `space::plates_write_growth`. Without that, the space check has to assume
+/// every byte of a new archive is net-new, which is safe but badly
+/// overstates the real requirement on a drive that already carries most of
+/// the same plates under the same names.
+#[derive(Debug, Clone, Default)]
+pub struct PlatesInventory {
+    pub total_bytes: u64,
+    pub file_count: usize,
+    pub sizes: HashMap<PathBuf, u64>,
+    /// Folders or entries the walk could not read. On a drive that was
+    /// readable before, that is usually file-system damage — the same thing
+    /// that later stops an update — so the card says so up front.
+    pub unreadable: usize,
+}
+
+/// Walk a drive's plates folder once and record what is there.
+pub fn measure_plates(dir: &Path) -> PlatesInventory {
+    measure_plates_until(dir, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+/// `measure_plates`, abandoned (returning `None`) as soon as `stop` is set —
+/// so an update that starts while the window is still measuring does not
+/// have to share the USB stick with a walk whose answer nobody needs any more.
+pub fn measure_plates_until(dir: &Path, stop: &AtomicBool) -> Option<PlatesInventory> {
+    let mut inventory = PlatesInventory::default();
+    collect_plate_sizes(dir, dir, &mut inventory, stop);
+    (!stop.load(Ordering::Relaxed)).then_some(inventory)
+}
+
+fn collect_plate_sizes(
+    root: &Path,
+    dir: &Path,
+    inventory: &mut PlatesInventory,
+    stop: &AtomicBool,
+) {
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A plates folder that does not exist yet is simply empty.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(_) => {
+            inventory.unreadable += 1;
+            return;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            inventory.unreadable += 1;
             continue;
         };
-        for entry in entries.flatten() {
-            match entry.file_type() {
-                Ok(t) if t.is_dir() => stack.push(entry.path()),
-                Ok(t) if t.is_file() => {
-                    files += 1;
-                    bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => collect_plate_sizes(root, &path, inventory, stop),
+            Ok(t) if t.is_file() => {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                inventory.file_count += 1;
+                inventory.total_bytes += size;
+                if let Ok(relative) = path.strip_prefix(root) {
+                    inventory.sizes.insert(relative.to_path_buf(), size);
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
-    (bytes, files)
 }
 
 // ---------------------------------------------------------------------------

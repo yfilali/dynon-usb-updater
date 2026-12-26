@@ -29,19 +29,16 @@ and verifies every database it writes by reading it back.
 
 ## Installing
 
-**Flathub** (recommended)
+Install it from source, for just your user (no sudo):
 
 ```sh
-flatpak install flathub io.github.yfilali.DynonUSBUpdater
+git clone https://github.com/yfilali/dynon-usb-updater.git
+cd dynon-usb-updater
+scripts/install.sh
 ```
 
-**Arch / Manjaro**
-
-```sh
-yay -S dynon-usb-updater
-```
-
-**From source** — see [Building](#building) below.
+See [Building](#building) for what it needs. Run the same script again after
+`git pull` to update.
 
 ## Using it
 
@@ -115,8 +112,9 @@ This matters more than anything else in this README, so it is explicit:
   packages, and only those — a `.duc` is only ever deleted when it parses as
   a database package itself, never a firmware update sitting next to it —
   and only when *Replace Older Databases* is on (it is by default)
-- the entire contents of `ChartData/Plates`, and only when you have selected a
-  plates archive
+- plates in `ChartData/Plates` that the new cycle no longer contains, and only
+  when you have selected a plates archive. Plates the new cycle still has are
+  left alone when they are already identical, and overwritten when they are not
 
 **It never touches anything else** — your `CHARTS-*.key`, `FACTORY`, logbooks,
 settings archives, manuals, flight logs, or any other file or folder on the
@@ -130,11 +128,30 @@ Other safety behaviour worth knowing:
 - *Verify Copies* (on by default) re-reads each database from the drive and
   compares SHA-256 against the source. A mismatch fails that drive and deletes
   the bad copy rather than leaving it.
-- Space is checked per drive before anything is written, counting the space
-  that clearing the old plates will free.
-- Once the plates folder has been erased, stopping leaves it incomplete. The
-  app says so plainly, asks you to confirm, and refuses to close silently while
-  a run is in progress. It also prevents your computer from suspending mid-run.
+- Space is checked per drive before anything is written. Replacing a
+  same-kind database gets credit for the one it retires — *Replace Older
+  Databases* deletes that file before copying the new one, so the copy only
+  needs the difference. Plates are trickier: new and changed plates are
+  written *before* anything is deleted (see below), so nothing currently in
+  `ChartData/Plates` is freed in time to offset the write pass — crediting it
+  as if it were already gone is how an earlier version of this check failed
+  two real drives that were nearly full. But the check also doesn't assume
+  the whole archive is new: it matches the archive's plates against what's
+  actually on the drive by name, and a plate that's just being revised in
+  place only costs its growth, not its full size again — which is normally
+  most of a cycle, since Dynon only gives a plate a new name when the chart
+  itself changed enough to need one. Until that match has run (right when a
+  drive is first plugged in), the figure falls back to the archive's full
+  size: cautious, never wrong in the direction of starting a run that can't
+  finish. The two stages don't pool space either: the databases are copied
+  before the plates folder frees anything, so they have to fit as things
+  stand when the run starts.
+- Plates are written before anything is deleted — new and changed ones go
+  down first, and only plates the new cycle genuinely has no use for are
+  removed afterward. Once the first plate has been written, stopping leaves
+  the folder incomplete. The app says so plainly, asks you to confirm, and
+  refuses to close silently while a run is in progress. It also prevents your
+  computer from suspending mid-run.
 - If one drive fails, the others still finish, and the result page tells you
   which failed and why.
 
@@ -152,6 +169,66 @@ evidence, not by its name: a `ChartData` folder, `.dup` files at the root, a
 volume label. It also compares the drive's chart key against the entitlement id
 of the files you are installing, and warns you if the drive belongs to a
 different SkyView.
+
+**Which plates actually get rewritten.** A new cycle changes a few thousand
+plates out of twenty-odd thousand, so the app syncs rather than wipes: it
+compares what is on the drive against the archive and writes only what is new
+or different. The comparison has to be cheap or it just moves the cost, since
+reading ten gigabytes off a USB stick takes most of the time a full rewrite
+would. So each run leaves a small index beside the plates folder
+(`ChartData/.dynon-plates-index`) recording the size, timestamp and checksum of
+every plate it left there. On the next run, a plate whose size and timestamp
+still match is settled from the directory listing alone; only the ones that
+moved are read back and checksummed. The first run on a drive, or one whose
+index is missing, does the full read — exactly as before.
+
+**Starting right away.** You can press Update while a drive still says
+*Checking space…*: the update measures each drive again before writing
+anything to it, and leaves a drive untouched if the cycle doesn't fit.
+
+**A drive with file-system errors.** A stick pulled from the aircraft without
+being ejected can carry errors that make Linux switch it to read-only partway
+through an update. The app tests each drive with a small write before changing
+anything, stops a drive at the first sign of this, and offers **Repair
+Drive…** — on the drive's card menu, on the warning banner, and on the result
+page. Repair goes through the system's disk service (UDisks, as GNOME Disks
+does); your computer may ask for your password. After a repair, the next
+update re-checks every plate on that drive, so it takes longer once.
+
+What that cannot catch is a drive that corrupts a file *afterwards* without
+changing its size or timestamp. If you suspect a drive of that, turn on
+**Rewrite Every Plate** in Preferences: it ignores the index and rewrites the
+folder from scratch.
+
+**Plates that only changed name are moved, not rewritten.** A plate's
+filename carries its airport's row number in Dynon's chart database, and those
+numbers shift whenever an airport is added or dropped — so most charts change
+name every cycle, and the same name usually holds a different airport next
+time. When a plate the new cycle wants is already on the drive, byte for byte,
+under another name, the update moves it instead of writing it again. Most
+other plates genuinely differ: the FAA prints each cycle's effective dates in
+the margin of every plate, and that date is how you confirm a plate is
+current, so those are always rewritten.
+
+**Why "write" comes before "delete."** Because names shift, roughly half of
+what looks like "removed" on a real cycle is really just a rename: the chart
+is still part of the new cycle, under a new name. Deleting those old names before writing the
+new ones would mean an interruption partway through could leave your SkyView
+without approach plates it is supposed to still have, for as long as it takes
+the write pass to catch up. So every new or changed plate lands first; only
+once that is done does anything get removed — which means the worst an
+interruption can leave behind is some already-superseded plates still taking
+up space, not missing ones.
+
+Writing first has one real cost: a plates folder that's gone several cycles
+without ever being fully cleaned up can hit FAT32's own cap on a directory's
+size — 65,536 entries, 2 MiB — regardless of how much free space the drive
+reports. When that happens, not one more file can be created in that folder
+until something is removed, no matter how roomy the drive looks. If a plate
+write hits exactly that wall, the app clears just enough already-confirmed
+obsolete plates to make room and carries on — it never deletes more than it
+has to, and it only ever touches plates with no use under any name in the
+new cycle.
 
 **How the archive is unpacked.** A wrapping `ChartData/` and `Plates/` folder is
 removed so plates land in the right place, archive litter (`.DS_Store`,
@@ -176,7 +253,7 @@ leaves an unreachable process behind.
 
 ## Troubleshooting
 
-**My drive doesn't appear.** If you installed from Flathub, the sandbox may not
+**My drive doesn't appear.** If you run the Flatpak build, the sandbox may not
 have permission to see removable media. The app detects this and tells you; the
 fix is either to choose the drive's folder manually (which always works), or to
 grant permission once:
@@ -206,12 +283,17 @@ exit.
 
 ## Building
 
-Requires Rust 1.80+, GTK 4.16+, and libadwaita 1.7+.
+Requires Rust 1.92+, Meson, GTK 4.20+, and libadwaita 1.7+.
 
 ```sh
 meson setup build
 meson install -C build
 ```
+
+To install for just your user (no sudo, under `~/.local`) and pick it up in
+your app launcher, use `scripts/install.sh` — it sets up `build/` with
+`--prefix=$HOME/.local` if needed and re-runs `meson install -C build`
+otherwise, so it's safe to re-run after every change.
 
 For development, plain Cargo works too — but the app needs its GSettings schema
 to be findable:
